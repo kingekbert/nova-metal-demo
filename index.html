@@ -1435,7 +1435,33 @@
       if (lower.includes('invalid login')) {
         return 'ایمیل یا رمز عبور اشتباه است.';
       }
+      if (lower.includes('conflict')) {
+        return 'تداخل ویرایش: این رکورد لحظاتی پیش توسط کاربر دیگری تغییر یافته است. داده‌های تازه بارگذاری می‌شوند.';
+      }
       return fallback;
+    }
+
+    function isJwtExpiredError(err) {
+      const msg = ((err && err.message) ? String(err.message) : '').toLowerCase();
+      const status = err && (err.status || err.code);
+      return (
+        status === 401 ||
+        msg.includes('jwt') ||
+        msg.includes('invalid token') ||
+        msg.includes('session_not_found') ||
+        (msg.includes('expired') && !msg.includes('permission') && !msg.includes('row-level'))
+      );
+    }
+
+    async function handleExpiredSession() {
+      try { if (sb) await sb.auth.signOut({ scope: 'local' }); } catch (_) {}
+      resetAppState();
+      showLoginScreen();
+      const errBox = document.getElementById('loginErrorBox');
+      if (errBox) {
+        errBox.textContent = 'نشست کاربری شما منقضی شده است. لطفاً مجدداً وارد شوید.';
+        errBox.classList.remove('hidden');
+      }
     }
 
     function openShipmentModalById(id) {
@@ -1514,7 +1540,7 @@
     });
 
     async function performUndo() {
-      if (!sb || undoStack.length === 0 || isAnyWriteBusy()) return;
+      if (!sb || !currentUser || undoStack.length === 0 || isAnyWriteBusy()) return;
       if (!hasRole('admin', 'operations', 'logistics')) return;
 
       const peek = undoStack[undoStack.length - 1];
@@ -1524,6 +1550,7 @@
         return;
       }
 
+      const myAuthSeq = _authSeq;
       _busyLocks.add('undo');
       const undoBtn = document.getElementById('undoBtn');
       if (undoBtn) undoBtn.disabled = true;
@@ -1534,109 +1561,154 @@
         if (action.type === 'update_logistics_status') {
           const allowed = ['iran_loaded', 'border', 'turkey_arrived', 'delivered'];
           if (!allowed.includes(action.prevStatus)) throw new Error('وضعیت بازگشتی نامعتبر است.');
-          if (action.expectedAfter) {
-            const sourceTable = currentRole === 'logistics' ? 'v_logistics_shipments' : 'shipments';
-            const { data: curRow, error: curErr } = await sb
-              .from(sourceTable)
-              .select('logistics_status')
-              .eq('id', action.id)
-              .maybeSingle();
-            if (curErr) throw curErr;
-            if (!curRow) throw new Error('این محموله دیگر در سرور وجود ندارد.');
-            if (curRow.logistics_status !== action.expectedAfter) {
-              const forceUndo = confirm('هشدار تداخل: وضعیت لجستیکی این محموله پس از تغییر شما توسط کاربر دیگری تغییر یافته است. آیا مطمئنید می‌خواهید آن را به حالت قبلی بازگردانید؟');
-              if (!forceUndo) {
-                undoStack.push(action);
-                await loadAllData();
-                return;
-              }
+          const sourceTable = currentRole === 'logistics' ? 'v_logistics_shipments' : 'shipments';
+          const { data: curRow, error: curErr } = await sb
+            .from(sourceTable)
+            .select('logistics_status')
+            .eq('id', action.id)
+            .maybeSingle();
+          if (myAuthSeq !== _authSeq || !currentUser) return;
+          if (curErr) throw curErr;
+          if (!curRow) throw new Error('این محموله دیگر در سرور وجود ندارد.');
+
+          let expectedStatusForRpc = action.expectedAfter || curRow.logistics_status;
+          if (action.expectedAfter && curRow.logistics_status !== action.expectedAfter) {
+            const forceUndo = confirm('هشدار تداخل: وضعیت لجستیکی این محموله پس از تغییر شما توسط کاربر دیگری تغییر یافته است. آیا مطمئنید می‌خواهید آن را به حالت قبلی بازگردانید؟');
+            if (!forceUndo) {
+              undoStack.push(action);
+              await loadAllData();
+              return;
             }
+            expectedStatusForRpc = curRow.logistics_status;
           }
           const { error } = await sb.rpc('update_shipment_logistics_status', {
             p_shipment_id: action.id,
-            p_new_status: action.prevStatus
+            p_new_status: action.prevStatus,
+            p_expected_status: expectedStatusForRpc
           });
+          if (myAuthSeq !== _authSeq || !currentUser) return;
           if (error) throw error;
           lastHighlightedId = action.id;
         } else if (action.type === 'update_shipment') {
-          const { id, prevData, expectedAfter } = action;
-          if (expectedAfter) {
-            const { data: curRow, error: curErr } = await sb
-              .from('shipments')
-              .select('id, ' + SHIPMENT_EDITABLE_FIELDS.join(', '))
-              .eq('id', id)
-              .maybeSingle();
-            if (curErr) throw curErr;
-            if (!curRow) throw new Error('این محموله دیگر در سرور وجود ندارد.');
-            if (hasShipmentSnapshotChanged(expectedAfter, buildShipmentSnapshot(curRow))) {
-              const forceUndo = confirm('هشدار تداخل: این محموله پس از ذخیره شما توسط کاربر دیگری تغییر یافته است. آیا مطمئنید می‌خواهید آن را به حالت قبلی بازگردانید؟');
-              if (!forceUndo) {
-                undoStack.push(action);
-                await loadAllData();
-                return;
-              }
+          const { id, prevData, expectedAfter, expectedVersion } = action;
+          const { data: curRow, error: curErr } = await sb
+            .from('shipments')
+            .select('id, version, ' + SHIPMENT_EDITABLE_FIELDS.join(', '))
+            .eq('id', id)
+            .maybeSingle();
+          if (myAuthSeq !== _authSeq || !currentUser) return;
+          if (curErr) throw curErr;
+          if (!curRow) throw new Error('این محموله دیگر در سرور وجود ندارد.');
+
+          const versionMismatch = expectedVersion !== undefined && expectedVersion !== null && Number(curRow.version) !== Number(expectedVersion);
+          const fieldsMismatch = expectedAfter && hasShipmentSnapshotChanged(expectedAfter, buildShipmentSnapshot(curRow));
+          if (versionMismatch || fieldsMismatch) {
+            const forceUndo = confirm('هشدار تداخل: این محموله پس از ذخیره شما توسط کاربر دیگری تغییر یافته است. آیا مطمئنید می‌خواهید آن را به حالت قبلی بازگردانید؟');
+            if (!forceUndo) {
+              undoStack.push(action);
+              await loadAllData();
+              return;
             }
           }
-          const { error } = await sb.from('shipments').update(prevData).eq('id', id);
+          const { data: updRows, error } = await sb
+            .from('shipments')
+            .update(prevData)
+            .eq('id', id)
+            .eq('version', curRow.version)
+            .select('version');
+          if (myAuthSeq !== _authSeq || !currentUser) return;
           if (error) throw error;
+          if (!updRows || updRows.length === 0) {
+            throw new Error('CONFLICT: shipment was modified concurrently during undo');
+          }
           lastHighlightedId = id;
         } else if (action.type === 'insert_shipment') {
           const { error } = await sb.from('shipments').delete().eq('id', action.id);
+          if (myAuthSeq !== _authSeq || !currentUser) return;
           if (error) throw error;
         } else if (action.type === 'insert_payment') {
           const { error } = await sb.from('payments').delete().eq('id', action.id);
+          if (myAuthSeq !== _authSeq || !currentUser) return;
           if (error) throw error;
         } else if (action.type === 'update_inventory') {
-          if (action.expectedAfter) {
-            const { data: curInv, error: curErr } = await sb
-              .from('iran_inventory')
-              .select('ready_tonnage, capacity_9998, capacity_9997')
-              .eq('id', action.id)
-              .maybeSingle();
-            if (curErr) throw curErr;
-            if (!curInv) throw new Error('رکورد انبار در سرور یافت نشد.');
-            const changed =
-              Number(curInv.ready_tonnage) !== Number(action.expectedAfter.ready_tonnage) ||
-              Number(curInv.capacity_9998) !== Number(action.expectedAfter.capacity_9998) ||
-              Number(curInv.capacity_9997) !== Number(action.expectedAfter.capacity_9997);
-            if (changed) {
-              const forceUndo = confirm('هشدار تداخل: موجودی انبار پس از ذخیره شما توسط کاربر دیگری تغییر یافته است. آیا می‌خواهید به حالت قبلی بازگردانید؟');
-              if (!forceUndo) {
-                undoStack.push(action);
-                await loadAllData();
-                return;
-              }
+          const { data: curInv, error: curErr } = await sb
+            .from('iran_inventory')
+            .select('ready_tonnage, capacity_9998, capacity_9997, version')
+            .eq('id', action.id)
+            .maybeSingle();
+          if (myAuthSeq !== _authSeq || !currentUser) return;
+          if (curErr) throw curErr;
+          if (!curInv) throw new Error('رکورد انبار در سرور یافت نشد.');
+          const versionMismatch = action.expectedVersion !== undefined && action.expectedVersion !== null && Number(curInv.version) !== Number(action.expectedVersion);
+          const fieldsMismatch = action.expectedAfter && (
+            Number(curInv.ready_tonnage) !== Number(action.expectedAfter.ready_tonnage) ||
+            Number(curInv.capacity_9998) !== Number(action.expectedAfter.capacity_9998) ||
+            Number(curInv.capacity_9997) !== Number(action.expectedAfter.capacity_9997)
+          );
+          if (versionMismatch || fieldsMismatch) {
+            const forceUndo = confirm('هشدار تداخل: موجودی انبار پس از ذخیره شما توسط کاربر دیگری تغییر یافته است. آیا می‌خواهید به حالت قبلی بازگردانید؟');
+            if (!forceUndo) {
+              undoStack.push(action);
+              await loadAllData();
+              return;
             }
           }
-          const { error } = await sb.from('iran_inventory').update(action.prevData).eq('id', action.id);
+          const { data: updRows, error } = await sb
+            .from('iran_inventory')
+            .update(action.prevData)
+            .eq('id', action.id)
+            .eq('version', curInv.version)
+            .select('version');
+          if (myAuthSeq !== _authSeq || !currentUser) return;
           if (error) throw error;
+          if (!updRows || updRows.length === 0) {
+            throw new Error('CONFLICT: inventory was modified concurrently during undo');
+          }
         } else if (action.type === 'insert_ledger') {
           const { error } = await sb.from('ledger_entries').delete().eq('id', action.id);
+          if (myAuthSeq !== _authSeq || !currentUser) return;
           if (error) throw error;
         } else if (action.type === 'insert_ledger_multi') {
           const { error } = await sb.from('ledger_entries').delete().in('id', action.ids);
+          if (myAuthSeq !== _authSeq || !currentUser) return;
           if (error) throw error;
         } else if (action.type === 'delete_ledger') {
           const { error } = await sb.from('ledger_entries').insert([action.prevData]);
+          if (myAuthSeq !== _authSeq || !currentUser) return;
           if (error) throw error;
         } else if (action.type === 'delete_shipment') {
           const { error } = await sb.from('shipments').insert([action.prevData]);
+          if (myAuthSeq !== _authSeq || !currentUser) return;
           if (error) throw error;
         } else if (action.type === 'delete_payment') {
           const { error } = await sb.from('payments').insert([action.prevData]);
+          if (myAuthSeq !== _authSeq || !currentUser) return;
           if (error) throw error;
         } else {
           throw new Error('عملیات بازگردانی ناشناخته است.');
         }
 
         await loadAllData();
-        if (currentUser) showToast('آخرین تغییر با موفقیت به حالت قبل بازگردانده شد.', false);
+        if (myAuthSeq === _authSeq && currentUser) {
+          showToast('آخرین تغییر با موفقیت به حالت قبل بازگردانده شد.', false);
+        }
       } catch (err) {
+        if (myAuthSeq !== _authSeq || !currentUser) return;
+        console.error('performUndo error:', err);
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
+          return;
+        }
         undoStack.push(action);
         alert(getFriendlyError(err, 'خطا در بازگردانی تغییر.'));
+        if (String(err && err.message || '').toLowerCase().includes('conflict')) {
+          await loadAllData();
+        }
       } finally {
-        _busyLocks.delete('undo');
-        updateUndoUI();
+        if (myAuthSeq === _authSeq) {
+          _busyLocks.delete('undo');
+          updateUndoUI();
+        }
       }
     }
 
@@ -1689,11 +1761,14 @@
 
       sb = window.supabase.createClient(url, key);
 
-      // پایش وضعیت نشست (هدایت خودکار به ورود در صورت انقضای توکن)
+      // پایش وضعیت نشست (خروج خودکار یا هم‌گام‌سازی هنگام تغییر کاربر در تب موازی)
       sb.auth.onAuthStateChange((event, session) => {
         if (event === 'SIGNED_OUT' || (!session && currentUser)) {
           resetAppState();
           showLoginScreen();
+        } else if (session && session.user && currentUser && session.user.id !== currentUser.id) {
+          resetAppState();
+          onUserAuthenticated(session.user);
         }
       });
 
@@ -1777,6 +1852,8 @@
       undoStack = [];
       auditLogsCache = [];
       lastHighlightedId = null;
+      currentAccFormMode = 'simple';
+      currentAnalyticsCargo = 'Zinc';
       window._kpiAnimatedOnce = false;
       window._lastAnalyticsSold = [];
 
@@ -1836,7 +1913,10 @@
         prevWeight: '0 kg',
         prevUnitRate: '$0.00',
         prevTotalUsd: '$0.00',
-        shipModalTitle: 'ثبت محموله جدید'
+        shipModalTitle: 'ثبت محموله جدید',
+        reportDebtAllOpt: 'همه مشتریان',
+        logisticsAllOpt: 'همه محموله‌ها',
+        monthlyPerfTitle: 'جدول عملکرد ماهانه'
       };
       Object.entries(textDefaults).forEach(([elId, val]) => {
         const el = document.getElementById(elId);
@@ -1845,7 +1925,7 @@
 
       // پاک‌سازی فیلدهای ورودی فرم‌ها و جستجوها (از جمله رمز عبور در خروج خودکار)
       const inputIdsToClear = [
-        'loginPassword', 'reportCustSearch', 'shipSearch', 'custTabSearch',
+        'loginEmail', 'loginPassword', 'reportCustSearch', 'shipSearch', 'custTabSearch',
         'logisticsSearch', 'ledSearch', 'auditSearch', 'payAmount', 'payNotes',
         'ledAmount', 'ledDesc', 'ledKur', 'exFromAmount', 'exToAmount', 'exKur',
         'editShipId', 'newAccName', 'ledFilterFrom', 'ledFilterTo'
@@ -1854,6 +1934,30 @@
         const el = document.getElementById(elId);
         if (el) el.value = '';
       });
+
+      // بازنشانی وضعیت ظاهری فرم حسابداری و دکمه‌های انتخاب کالا به حالت پیش‌فرض
+      const btnAccS = document.getElementById('accModeSimple');
+      const btnAccE = document.getElementById('accModeExchange');
+      const btnAccT = document.getElementById('accModeTankhah');
+      const accActiveCls = 'px-3.5 py-1.5 rounded-md text-xs font-bold bg-[#0F172A] text-white transition';
+      const accIdleCls = 'px-3.5 py-1.5 rounded-md text-xs font-bold text-gray-600 hover:text-gray-900 transition';
+      if (btnAccS) btnAccS.className = accActiveCls;
+      if (btnAccE) btnAccE.className = accIdleCls;
+      if (btnAccT) btnAccT.className = accIdleCls;
+      const simpleFormEl = document.getElementById('ledgerSimpleForm');
+      const exFormEl = document.getElementById('ledgerExchangeForm');
+      if (simpleFormEl) simpleFormEl.classList.remove('hidden');
+      if (exFormEl) exFormEl.classList.add('hidden');
+      const ledDescEl = document.getElementById('ledDesc');
+      if (ledDescEl) ledDescEl.placeholder = 'مثلاً کارمزد بانکی، واریزی مشتری، هزینه گمرک یا تنخواه...';
+
+      const zBtn = document.getElementById('btnCargoZinc');
+      const cBtn = document.getElementById('btnCargoCopper');
+      if (zBtn) zBtn.className = 'px-3.5 py-1.5 rounded-md text-xs font-bold bg-[#0F766E] text-white transition';
+      if (cBtn) cBtn.className = 'px-3.5 py-1.5 rounded-md text-xs font-bold text-gray-600 hover:text-gray-900 transition';
+
+      // بازگردانی دکمه‌هایی که هنگام خروج در حالت بارگذاری (loading) مانده‌اند
+      document.querySelectorAll('button[data-orig-html]').forEach(btn => withButtonLoading(btn, false));
 
       const alertBanner = document.getElementById('overdueAlertBanner');
       if (alertBanner) alertBanner.classList.add('hidden');
@@ -1905,6 +2009,8 @@
 
         currentUser = user;
         currentRole = prof.role;
+        undoStack = [];
+        updateUndoUI();
         const fullName = prof.full_name || user.email.split('@')[0];
         applyRolePermissions(fullName, prof.role);
         hideLoginScreen();
@@ -2027,24 +2133,8 @@
       } catch (err) {
         if (mySeq !== _loadSeq) return;
         console.error('loadAllData error:', err);
-        const msg = ((err && err.message) ? String(err.message) : '').toLowerCase();
-        const status = err && (err.status || err.code);
-        const isJwtExpired =
-          status === 401 ||
-          msg.includes('jwt') ||
-          msg.includes('invalid token') ||
-          msg.includes('session_not_found') ||
-          (msg.includes('expired') && !msg.includes('permission') && !msg.includes('row-level'));
-
-        if (isJwtExpired) {
-          try { await sb.auth.signOut(); } catch (_) {}
-          resetAppState();
-          showLoginScreen();
-          const errBox = document.getElementById('loginErrorBox');
-          if (errBox) {
-            errBox.textContent = 'نشست کاربری شما منقضی شده است. لطفاً مجدداً وارد شوید.';
-            errBox.classList.remove('hidden');
-          }
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
         } else {
           alert(getFriendlyError(err, 'خطا در دریافت اطلاعات از سرور.'));
         }
@@ -2124,7 +2214,7 @@
         for (const sh of sortedShips) {
           const amt = Number(sh.tutar_usd || 0);
           if (amt <= 0) {
-            fifoMap[sh.id] = { status: 'paid', paid: 0, remaining: 0 };
+            fifoMap[sh.id] = { status: 'unpriced', paid: 0, remaining: 0 };
             continue;
           }
           if (paidRemain >= amt - 0.5) {
@@ -2473,6 +2563,7 @@
       };
       return {
         id: row.id || null,
+        version: row.version !== null && row.version !== undefined ? Number(row.version) : null,
         shipment_code: toStrOrNull(row.shipment_code) || '',
         plate_number: toStrOrNull(row.plate_number),
         cargo_type: toStrOrNull(row.cargo_type) || 'Zinc',
@@ -2539,7 +2630,8 @@
 
     async function handleSaveShipment(e) {
       e.preventDefault();
-      if (!sb || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      if (!sb || !currentUser || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      const myAuthSeq = _authSeq;
       const id = document.getElementById('editShipId').value;
       const custId = document.getElementById('shipCustomer').value || null;
       const lmeFixVal = document.getElementById('shipLmeFix').value;
@@ -2573,6 +2665,8 @@
       if (payload.agreement_type !== null && !['spot_fix', 'average_lme', 'maturity_lme'].includes(payload.agreement_type)) return alert('نوع توافق قیمتی نامعتبر است.');
       if (payload.customer_id && !state.customers.some(c => c.id === payload.customer_id)) return alert('مشتری انتخاب‌شده معتبر نیست.');
       if (!isValidDateStr(payload.sale_date) || !isValidDateStr(payload.fix_date)) return alert('فرمت تاریخ واردشده نامعتبر است.');
+      if (payload.lme_fix === null && payload.fix_date) return alert('ثبت تاریخ فیکس بدون وارد کردن نرخ LME Fix مجاز نیست.');
+      if (payload.sale_date && payload.fix_date && payload.fix_date < payload.sale_date) return alert('تاریخ فیکس LME نمی‌تواند قبل از تاریخ فروش باشد.');
       if (!isFinitePositive(payload.iran_weight)) return alert('وزن باسکول ایران باید عددی معتبر و بزرگ‌تر از صفر باشد.');
       if (payload.turkey_weight !== null && !isFinitePositive(payload.turkey_weight)) return alert('وزن باسکول ترکیه باید عددی معتبر و بزرگ‌تر از صفر باشد.');
       if (payload.lme_open !== null && !isFinitePositive(payload.lme_open)) return alert('نرخ LME Open باید عددی معتبر و بزرگ‌تر از صفر باشد.');
@@ -2590,7 +2684,7 @@
       try {
 
       if (id) {
-        // کنترل هم‌زمانی کامل (Optimistic Concurrency Control) روی تمام فیلدهای قابل ویرایش
+        // کنترل هم‌زمانی اتمیک (Atomic OCC با ستون version و مقایسه تمام فیلدها)
         if (!window._editShipSnapshot || window._editShipSnapshot.id !== id) {
           alert('اطلاعات مرجع ویرایش این محموله در دسترس نیست. فرم بسته می‌شود تا داده‌های تازه بارگذاری شوند.');
           closeShipmentModal();
@@ -2600,15 +2694,13 @@
 
         const { data: freshRow, error: freshErr } = await sb
           .from('shipments')
-          .select('id, ' + SHIPMENT_EDITABLE_FIELDS.join(', '))
+          .select('id, version, ' + SHIPMENT_EDITABLE_FIELDS.join(', '))
           .eq('id', id)
           .maybeSingle();
 
-        if (freshErr) {
-          console.error('Shipment OCC fetch error:', freshErr);
-          alert(getFriendlyError(freshErr, 'خطا در بررسی وضعیت فعلی محموله در سرور. ذخیره متوقف شد.'));
-          return;
-        }
+        if (myAuthSeq !== _authSeq || !currentUser) return;
+
+        if (freshErr) throw freshErr;
 
         if (!freshRow) {
           alert('این محموله در سرور یافت نشد (ممکن است توسط کاربر دیگری حذف شده باشد). ذخیره متوقف شد.');
@@ -2618,7 +2710,8 @@
         }
 
         const freshSnap = buildShipmentSnapshot(freshRow);
-        if (hasShipmentSnapshotChanged(window._editShipSnapshot, freshSnap)) {
+        const verChanged = window._editShipSnapshot.version !== null && Number(freshRow.version) !== Number(window._editShipSnapshot.version);
+        if (verChanged || hasShipmentSnapshotChanged(window._editShipSnapshot, freshSnap)) {
           const overwrite = confirm('هشدار تداخل ویرایش: یک یا چند فیلد این محموله پس از باز شدن فرم توسط کاربر دیگری تغییر کرده است. آیا می‌خواهید تغییرات جدید شما جایگزین شود؟ (توصیه: روی Cancel بزنید تا اطلاعات تازه بارگذاری شود)');
           if (!overwrite) {
             closeShipmentModal();
@@ -2646,17 +2739,33 @@
           notes: freshRow.notes
         };
 
-        const res = await sb.from('shipments').update(payload).eq('id', id);
+        const res = await sb
+          .from('shipments')
+          .update(payload)
+          .eq('id', id)
+          .eq('version', freshRow.version)
+          .select('version');
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         if (res.error) throw res.error;
+        if (!res.data || res.data.length === 0) {
+          alert('تداخل هم‌زمانی: این محموله دقیقاً در لحظه ذخیره توسط کاربر دیگری تغییر یافت. فرم بسته شده و داده‌های تازه بارگذاری می‌شوند.');
+          closeShipmentModal();
+          await loadAllData();
+          return;
+        }
+
+        const newVersion = res.data[0].version;
         undoStack.push({
           type: 'update_shipment',
           id,
           prevData,
-          expectedAfter: buildShipmentSnapshot({ id, ...payload })
+          expectedVersion: newVersion,
+          expectedAfter: buildShipmentSnapshot({ id, version: newVersion, ...payload })
         });
         lastHighlightedId = id;
       } else {
         const res = await sb.from('shipments').insert([payload]).select();
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         if (res.error) throw res.error;
         if (res.data && res.data[0]) {
           undoStack.push({ type: 'insert_shipment', id: res.data[0].id });
@@ -2667,19 +2776,29 @@
       updateUndoUI();
       closeShipmentModal();
       await loadAllData();
-      if (currentUser) showToast(`محموله ${payload.shipment_code} ذخیره شد و در جای خود ثابت ماند.`, true);
+      if (myAuthSeq === _authSeq && currentUser) {
+        showToast(`محموله ${payload.shipment_code} ذخیره شد و در جای خود ثابت ماند.`, true);
+      }
       } catch (err) {
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         console.error('handleSaveShipment error:', err);
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
+          return;
+        }
         alert(getFriendlyError(err, id ? 'خطا در ذخیره تغییرات محموله.' : 'خطا در ثبت محموله جدید.'));
       } finally {
-        _busyLocks.delete('save_shipment');
-        withButtonLoading(submitBtn, false);
+        if (myAuthSeq === _authSeq) {
+          _busyLocks.delete('save_shipment');
+          withButtonLoading(submitBtn, false);
+        }
       }
     }
 
 
     async function handleDeleteShipment() {
-      if (!sb || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      if (!sb || !currentUser || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      const myAuthSeq = _authSeq;
       const id = document.getElementById('editShipId').value;
       if (!id) return;
       const oldShip = state.shipments.find(s => s.id === id);
@@ -2690,40 +2809,61 @@
       _busyLocks.add('delete_shipment');
       withButtonLoading(delBtn, true, 'در حال حذف...');
       try {
-      const prevData = {
-        id: oldShip.id,
-        shipment_code: oldShip.shipment_code,
-        plate_number: oldShip.plate_number,
-        cargo_type: oldShip.cargo_type,
-        customer_id: oldShip.customer_id,
-        iran_weight: oldShip.iran_weight,
-        turkey_weight: oldShip.turkey_weight,
-        lme_open: oldShip.lme_open,
-        lme_fix: oldShip.lme_fix,
-        premium_amount: oldShip.premium_amount,
-        price_multiplier: oldShip.price_multiplier,
-        agreement_type: oldShip.agreement_type,
-        logistics_status: oldShip.logistics_status,
-        sale_date: oldShip.sale_date,
-        fix_date: oldShip.fix_date,
-        financial_status: oldShip.financial_status,
-        notes: oldShip.notes
-      };
+        const { data: deletedRow, error } = await sb
+          .from('shipments')
+          .delete()
+          .eq('id', id)
+          .select()
+          .maybeSingle();
+        if (myAuthSeq !== _authSeq || !currentUser) return;
+        if (error) throw error;
+        if (!deletedRow) {
+          alert('این محموله قبلاً در سرور حذف شده است.');
+          closeShipmentModal();
+          await loadAllData();
+          return;
+        }
 
-      const { error } = await sb.from('shipments').delete().eq('id', id);
-      if (error) throw error;
+        const prevData = {
+          id: deletedRow.id,
+          shipment_code: deletedRow.shipment_code,
+          plate_number: deletedRow.plate_number,
+          cargo_type: deletedRow.cargo_type,
+          customer_id: deletedRow.customer_id,
+          iran_weight: deletedRow.iran_weight,
+          turkey_weight: deletedRow.turkey_weight,
+          lme_open: deletedRow.lme_open,
+          lme_fix: deletedRow.lme_fix,
+          premium_amount: deletedRow.premium_amount,
+          price_multiplier: deletedRow.price_multiplier,
+          agreement_type: deletedRow.agreement_type,
+          logistics_status: deletedRow.logistics_status,
+          sale_date: deletedRow.sale_date,
+          fix_date: deletedRow.fix_date,
+          financial_status: deletedRow.financial_status,
+          notes: deletedRow.notes
+        };
 
-      undoStack.push({ type: 'delete_shipment', prevData });
-      updateUndoUI();
-      closeShipmentModal();
-      await loadAllData();
-      if (currentUser) showToast(`محموله ${oldShip.shipment_code} حذف شد.`, true);
+        undoStack.push({ type: 'delete_shipment', prevData });
+        updateUndoUI();
+        closeShipmentModal();
+        await loadAllData();
+        if (myAuthSeq === _authSeq && currentUser) {
+          showToast(`محموله ${deletedRow.shipment_code} حذف شد.`, true);
+        }
       } catch (err) {
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         console.error('handleDeleteShipment error:', err);
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
+          return;
+        }
         alert(getFriendlyError(err, 'خطا در حذف محموله.'));
       } finally {
-        _busyLocks.delete('delete_shipment');
-        withButtonLoading(delBtn, false);
+        if (myAuthSeq === _authSeq) {
+          _busyLocks.delete('delete_shipment');
+          withButtonLoading(delBtn, false);
+        }
       }
     }
 
@@ -2990,11 +3130,13 @@
       const ships = state.shipments.filter(s => s.customer_id === custId);
       document.getElementById('drawerShipList').innerHTML = ships.map(s => {
         const fInfo = (c.fifoMap && c.fifoMap[s.id]) || { status: 'unpaid', paid: 0, remaining: Number(s.tutar_usd || 0) };
-        const fifoBadge = fInfo.status === 'paid'
-          ? '<span class="mr-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700">تسویه</span>'
-          : (fInfo.status === 'partial'
-            ? `<span class="mr-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-50 text-sky-700 num">جزئی (مانده $${fmtNum(fInfo.remaining, 0)})</span>`
-            : '<span class="mr-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-50 text-rose-700">تسویه‌نشده</span>');
+        const fifoBadge = fInfo.status === 'unpriced'
+          ? '<span class="mr-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-600">بدون نرخ</span>'
+          : (fInfo.status === 'paid'
+            ? '<span class="mr-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700">تسویه</span>'
+            : (fInfo.status === 'partial'
+              ? `<span class="mr-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-50 text-sky-700 num">جزئی (مانده $${fmtNum(fInfo.remaining, 0)})</span>`
+              : '<span class="mr-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-50 text-rose-700">تسویه‌نشده</span>'));
         return `
         <button type="button" onclick="closeCustomerDrawer(); openShipmentModalById('${s.id}')" class="w-full p-2.5 flex items-center justify-between bg-white hover:bg-gray-50 transition cursor-pointer text-right">
           <div>
@@ -3268,7 +3410,8 @@
 
     async function handleAddPayment(e) {
       e.preventDefault();
-      if (!sb || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      if (!sb || !currentUser || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      const myAuthSeq = _authSeq;
       const payload = {
         customer_id: document.getElementById('payCustomerId').value,
         payment_date: document.getElementById('payDate').value || null,
@@ -3294,6 +3437,7 @@
       withButtonLoading(submitBtn, true, 'در حال ثبت...');
       try {
         const { data, error } = await sb.from('payments').insert([payload]).select();
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         if (error) throw error;
         if (data && data[0]) {
           undoStack.push({ type: 'insert_payment', id: data[0].id });
@@ -3301,43 +3445,73 @@
         }
         e.target.reset();
         await loadAllData();
-        if (currentUser) showToast('واریزی مشتری ثبت شد.', true);
+        if (myAuthSeq === _authSeq && currentUser) showToast('واریزی مشتری ثبت شد.', true);
       } catch (err) {
+        if (myAuthSeq !== _authSeq || !currentUser) return;
+        console.error('handleAddPayment error:', err);
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
+          return;
+        }
         alert(getFriendlyError(err, 'خطا در ثبت پرداخت.'));
       } finally {
-        _busyLocks.delete('add_payment');
-        withButtonLoading(submitBtn, false);
+        if (myAuthSeq === _authSeq) {
+          _busyLocks.delete('add_payment');
+          withButtonLoading(submitBtn, false);
+        }
       }
     }
 
 
     async function handleDeletePayment(payId, custId) {
-      if (!sb || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      if (!sb || !currentUser || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      const myAuthSeq = _authSeq;
       const oldPay = state.payments.find(p => p.id === payId);
       if (!oldPay) return;
       if (!confirm(`آیا از حذف واریزی به مبلغ $${fmtNum(oldPay.amount_usd)} مطمئن هستید؟`)) return;
 
       _busyLocks.add('del_payment_' + payId);
       try {
-        const { error } = await sb.from('payments').delete().eq('id', payId);
+        const { data: deletedRow, error } = await sb
+          .from('payments')
+          .delete()
+          .eq('id', payId)
+          .select()
+          .maybeSingle();
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         if (error) throw error;
+        if (!deletedRow) {
+          alert('این واریزی قبلاً در سرور حذف شده است.');
+          await loadAllData();
+          return;
+        }
 
         const prevData = {
-          id: oldPay.id,
-          customer_id: oldPay.customer_id,
-          payment_date: oldPay.payment_date,
-          amount_usd: oldPay.amount_usd,
-          notes: oldPay.notes
+          id: deletedRow.id,
+          customer_id: deletedRow.customer_id,
+          payment_date: deletedRow.payment_date,
+          amount_usd: deletedRow.amount_usd,
+          notes: deletedRow.notes
         };
         undoStack.push({ type: 'delete_payment', prevData });
         updateUndoUI();
         await loadAllData();
-        if (custId && currentUser && hasRole('admin', 'operations')) openCustomerDrawer(custId);
-        if (currentUser) showToast('واریزی حذف شد (قابل بازگردانی با Ctrl+Z).', true);
+        if (myAuthSeq === _authSeq && currentUser) {
+          if (custId && hasRole('admin', 'operations')) openCustomerDrawer(custId);
+          showToast('واریزی حذف شد (قابل بازگردانی با Ctrl+Z).', true);
+        }
       } catch (err) {
+        if (myAuthSeq !== _authSeq || !currentUser) return;
+        console.error('handleDeletePayment error:', err);
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
+          return;
+        }
         alert(getFriendlyError(err, 'خطا در حذف واریزی.'));
       } finally {
-        _busyLocks.delete('del_payment_' + payId);
+        if (myAuthSeq === _authSeq) {
+          _busyLocks.delete('del_payment_' + payId);
+        }
       }
     }
 
@@ -3455,7 +3629,8 @@
     }
 
     async function saveInventory(id, btnEl) {
-      if (!sb || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      if (!sb || !currentUser || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      const myAuthSeq = _authSeq;
       const rawTon = (document.getElementById('inv_ton_' + id)?.value ?? '').trim();
       const raw9998 = (document.getElementById('inv_9998_' + id)?.value ?? '').trim();
       const raw9997 = (document.getElementById('inv_9997_' + id)?.value ?? '').trim();
@@ -3482,18 +3657,15 @@
       _busyLocks.add('save_inv_' + id);
       withButtonLoading(btnEl, true, 'در حال ذخیره...');
       try {
-        // کنترل هم‌زمانی (OCC) روی رکورد انبار
+        // کنترل هم‌زمانی اتمیک (Atomic OCC با ستون version) روی رکورد انبار
         const { data: freshInv, error: freshErr } = await sb
           .from('iran_inventory')
-          .select('ready_tonnage, capacity_9998, capacity_9997')
+          .select('ready_tonnage, capacity_9998, capacity_9997, version')
           .eq('id', id)
           .maybeSingle();
 
-        if (freshErr) {
-          console.error('Inventory OCC fetch error:', freshErr);
-          alert(getFriendlyError(freshErr, 'خطا در بررسی وضعیت فعلی انبار در سرور. ذخیره متوقف شد.'));
-          return;
-        }
+        if (myAuthSeq !== _authSeq || !currentUser) return;
+        if (freshErr) throw freshErr;
         if (!freshInv) {
           alert('رکورد انبار در سرور یافت نشد. ذخیره متوقف شد.');
           await loadAllData();
@@ -3501,7 +3673,9 @@
         }
 
         if (oldInv) {
+          const verChanged = oldInv.version !== undefined && oldInv.version !== null && Number(freshInv.version) !== Number(oldInv.version);
           const changed =
+            verChanged ||
             Number(freshInv.ready_tonnage) !== Number(oldInv.ready_tonnage) ||
             Number(freshInv.capacity_9998) !== Number(oldInv.capacity_9998) ||
             Number(freshInv.capacity_9997) !== Number(oldInv.capacity_9997);
@@ -3514,12 +3688,24 @@
           }
         }
 
-        const { error } = await sb.from('iran_inventory').update(payload).eq('id', id);
+        const { data: updRows, error } = await sb
+          .from('iran_inventory')
+          .update(payload)
+          .eq('id', id)
+          .eq('version', freshInv.version)
+          .select('version');
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         if (error) throw error;
+        if (!updRows || updRows.length === 0) {
+          alert('تداخل هم‌زمانی: موجودی انبار دقیقاً در لحظه ذخیره توسط کاربر دیگری تغییر یافت. داده‌های تازه بارگذاری می‌شوند.');
+          await loadAllData();
+          return;
+        }
 
         undoStack.push({
           type: 'update_inventory',
           id,
+          expectedVersion: updRows[0].version,
           prevData: {
             ready_tonnage: freshInv.ready_tonnage,
             capacity_9998: freshInv.capacity_9998,
@@ -3533,25 +3719,33 @@
         });
         updateUndoUI();
         await loadAllData();
-        if (currentUser) showToast('موجودی انبار ایران به‌روزرسانی شد.', true);
+        if (myAuthSeq === _authSeq && currentUser) showToast('موجودی انبار ایران به‌روزرسانی شد.', true);
       } catch (err) {
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         console.error('saveInventory error:', err);
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
+          return;
+        }
         alert(getFriendlyError(err, 'خطا در ذخیره موجودی انبار.'));
       } finally {
-        _busyLocks.delete('save_inv_' + id);
-        withButtonLoading(btnEl, false);
+        if (myAuthSeq === _authSeq) {
+          _busyLocks.delete('save_inv_' + id);
+          withButtonLoading(btnEl, false);
+        }
       }
     }
 
     async function updateLogistics(id, newStatus, selectEl) {
-      if (!sb || !hasRole('admin', 'operations', 'logistics')) return;
+      if (!sb || !currentUser || !hasRole('admin', 'operations', 'logistics')) return;
+      const myAuthSeq = _authSeq;
       const oldShip = state.shipments.find(s => s.id === id);
       const allowedStatuses = ['iran_loaded', 'border', 'turkey_arrived', 'delivered'];
       if (!allowedStatuses.includes(newStatus)) {
         if (selectEl && oldShip) selectEl.value = oldShip.logistics_status;
         return alert('وضعیت لجستیکی نامعتبر است.');
       }
-      if (oldShip && oldShip.logistics_status === newStatus) return;
+      if (!oldShip || oldShip.logistics_status === newStatus) return;
       if (isAnyWriteBusy()) {
         if (selectEl && oldShip) selectEl.value = oldShip.logistics_status;
         return;
@@ -3562,22 +3756,33 @@
       try {
         const { error } = await sb.rpc('update_shipment_logistics_status', {
           p_shipment_id: id,
-          p_new_status: newStatus
+          p_new_status: newStatus,
+          p_expected_status: oldShip.logistics_status
         });
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         if (error) throw error;
-        if (oldShip) {
-          undoStack.push({ type: 'update_logistics_status', id, prevStatus: oldShip.logistics_status, expectedAfter: newStatus });
-          updateUndoUI();
-        }
+        undoStack.push({ type: 'update_logistics_status', id, prevStatus: oldShip.logistics_status, expectedAfter: newStatus });
+        updateUndoUI();
         lastHighlightedId = id;
         await loadAllData();
-        if (currentUser) showToast('موقعیت ناوگان به‌روزرسانی شد.', true);
+        if (myAuthSeq === _authSeq && currentUser) showToast('موقعیت ناوگان به‌روزرسانی شد.', true);
       } catch (err) {
+        if (myAuthSeq !== _authSeq || !currentUser) return;
+        console.error('updateLogistics error:', err);
         if (selectEl && oldShip) selectEl.value = oldShip.logistics_status;
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
+          return;
+        }
         alert(getFriendlyError(err, 'خطا در تغییر وضعیت ناوگان.'));
+        if (String(err && err.message || '').toLowerCase().includes('conflict')) {
+          await loadAllData();
+        }
       } finally {
-        _busyLocks.delete('log_' + id);
-        if (selectEl) selectEl.disabled = false;
+        if (myAuthSeq === _authSeq) {
+          _busyLocks.delete('log_' + id);
+          if (selectEl) selectEl.disabled = false;
+        }
       }
     }
 
@@ -3808,7 +4013,8 @@
 
     async function handleAddLedgerSimple(e) {
       e.preventDefault();
-      if (!sb || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      if (!sb || !currentUser || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      const myAuthSeq = _authSeq;
       const accId = document.getElementById('ledAccountId').value;
       const acc = state.accounts.find(a => a.id === accId);
       if (!acc) return alert('لطفاً یک حساب معتبر انتخاب کنید.');
@@ -3843,6 +4049,7 @@
       withButtonLoading(submitBtn, true, 'در حال ثبت...');
       try {
         const { data, error } = await sb.from('ledger_entries').insert([payload]).select();
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         if (error) throw error;
         if (data && data[0]) {
           undoStack.push({ type: 'insert_ledger', id: data[0].id });
@@ -3852,18 +4059,27 @@
         document.getElementById('ledDesc').value = '';
         document.getElementById('ledKur').value = '';
         await loadAllData();
-        if (currentUser) showToast('سند مالی با موفقیت در دفتر کل ثبت شد.', true);
+        if (myAuthSeq === _authSeq && currentUser) showToast('سند مالی با موفقیت در دفتر کل ثبت شد.', true);
       } catch (err) {
+        if (myAuthSeq !== _authSeq || !currentUser) return;
+        console.error('handleAddLedgerSimple error:', err);
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
+          return;
+        }
         alert(getFriendlyError(err, 'خطا در ثبت سند مالی.'));
       } finally {
-        _busyLocks.delete('add_ledger');
-        withButtonLoading(submitBtn, false);
+        if (myAuthSeq === _authSeq) {
+          _busyLocks.delete('add_ledger');
+          withButtonLoading(submitBtn, false);
+        }
       }
     }
 
     async function handleAddExchange(e) {
       e.preventDefault();
-      if (!sb || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      if (!sb || !currentUser || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      const myAuthSeq = _authSeq;
       const fromId = document.getElementById('exFromAccount').value;
       const toId = document.getElementById('exToAccount').value;
       if (fromId === toId) return alert('حساب مبدأ و مقصد نمی‌توانند یکسان باشند.');
@@ -3915,6 +4131,7 @@
       withButtonLoading(submitBtn, true, 'در حال ثبت...');
       try {
         const { data, error } = await sb.from('ledger_entries').insert(rows).select();
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         if (error) throw error;
         if (data && data.length) {
           undoStack.push({ type: 'insert_ledger_multi', ids: data.map(r => r.id) });
@@ -3923,42 +4140,70 @@
         document.getElementById('exFromAmount').value = '';
         document.getElementById('exToAmount').value = '';
         await loadAllData();
-        if (currentUser) showToast('تبدیل ارز در هر دو حساب ثبت شد.', true);
+        if (myAuthSeq === _authSeq && currentUser) showToast('تبدیل ارز در هر دو حساب ثبت شد.', true);
       } catch (err) {
+        if (myAuthSeq !== _authSeq || !currentUser) return;
+        console.error('handleAddExchange error:', err);
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
+          return;
+        }
         alert(getFriendlyError(err, 'خطا در ثبت تبدیل ارز.'));
       } finally {
-        _busyLocks.delete('add_exchange');
-        withButtonLoading(submitBtn, false);
+        if (myAuthSeq === _authSeq) {
+          _busyLocks.delete('add_exchange');
+          withButtonLoading(submitBtn, false);
+        }
       }
     }
 
     async function handleDeleteLedger(id) {
-      if (!sb || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      if (!sb || !currentUser || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      const myAuthSeq = _authSeq;
       const oldRow = state.ledger.find(l => l.id === id);
       if (!oldRow) return;
       if (!confirm('آیا از حذف این سند حسابداری مطمئن هستید؟ (پس از حذف، امکان بازگردانی با Ctrl+Z وجود دارد)')) return;
 
       _busyLocks.add('del_led_' + id);
       try {
-        const { error } = await sb.from('ledger_entries').delete().eq('id', id);
+        const { data: deletedRow, error } = await sb
+          .from('ledger_entries')
+          .delete()
+          .eq('id', id)
+          .select()
+          .maybeSingle();
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         if (error) throw error;
+        if (!deletedRow) {
+          alert('این سند قبلاً در سرور حذف شده است.');
+          await loadAllData();
+          return;
+        }
         const prevData = {
-          entry_date: oldRow.entry_date,
-          currency: oldRow.currency,
-          account_id: oldRow.account_id,
-          description: oldRow.description,
-          debit_borc: oldRow.debit_borc,
-          credit_alacak: oldRow.credit_alacak,
-          exchange_rate_kur: oldRow.exchange_rate_kur
+          entry_date: deletedRow.entry_date,
+          currency: deletedRow.currency,
+          account_id: deletedRow.account_id,
+          description: deletedRow.description,
+          debit_borc: deletedRow.debit_borc,
+          credit_alacak: deletedRow.credit_alacak,
+          exchange_rate_kur: deletedRow.exchange_rate_kur
         };
         undoStack.push({ type: 'delete_ledger', prevData });
         updateUndoUI();
         await loadAllData();
-        if (currentUser) showToast('سند حذف شد (قابل بازگردانی با Ctrl+Z).', true);
+        if (myAuthSeq === _authSeq && currentUser) showToast('سند حذف شد (قابل بازگردانی با Ctrl+Z).', true);
       } catch (err) {
+        if (myAuthSeq !== _authSeq || !currentUser) return;
+        console.error('handleDeleteLedger error:', err);
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
+          return;
+        }
         alert(getFriendlyError(err, 'خطا در حذف سند حسابداری.'));
       } finally {
-        _busyLocks.delete('del_led_' + id);
+        if (myAuthSeq === _authSeq) {
+          _busyLocks.delete('del_led_' + id);
+        }
       }
     }
 
@@ -3975,7 +4220,8 @@
 
     async function handleAddAccount(e) {
       e.preventDefault();
-      if (!sb || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      if (!sb || !currentUser || !hasRole('admin', 'operations') || isAnyWriteBusy()) return;
+      const myAuthSeq = _authSeq;
       const payload = {
         name: document.getElementById('newAccName').value.trim(),
         account_type: document.getElementById('newAccType').value,
@@ -3990,16 +4236,25 @@
       withButtonLoading(submitBtn, true, 'در حال ثبت...');
       try {
         const { error } = await sb.from('accounts').insert([payload]);
+        if (myAuthSeq !== _authSeq || !currentUser) return;
         if (error) throw error;
         e.target.reset();
         closeAccountModal();
         await loadAllData();
-        if (currentUser) showToast(`حساب «${payload.name}» اضافه شد.`, false);
+        if (myAuthSeq === _authSeq && currentUser) showToast(`حساب «${payload.name}» اضافه شد.`, false);
       } catch (err) {
+        if (myAuthSeq !== _authSeq || !currentUser) return;
+        console.error('handleAddAccount error:', err);
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
+          return;
+        }
         alert(getFriendlyError(err, 'خطا در ثبت حساب جدید.'));
       } finally {
-        _busyLocks.delete('add_account');
-        withButtonLoading(submitBtn, false);
+        if (myAuthSeq === _authSeq) {
+          _busyLocks.delete('add_account');
+          withButtonLoading(submitBtn, false);
+        }
       }
     }
 
@@ -4033,6 +4288,10 @@
       } catch (err) {
         if (myAuditSeq !== _auditSeq || !currentUser || !hasRole('admin')) return;
         console.error('loadAuditLogs error:', err);
+        if (isJwtExpiredError(err)) {
+          await handleExpiredSession();
+          return;
+        }
         if (body) {
           body.innerHTML = `<div class="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800">${escapeHtml(getFriendlyError(err, 'خطا در دریافت تاریخچه تغییرات از سرور.'))}</div>`;
         }
@@ -4184,8 +4443,9 @@
 
         if (sb && hasRole('admin')) {
           try {
-            const { data: logs } = await sb.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(1000);
+            const { data: logs, error: logsErr } = await sb.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(1000);
             if (myAuthSeq !== _authSeq || !currentUser || !hasRole('admin')) return;
+            if (logsErr) throw logsErr;
             if (logs && logs.length) {
               XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(logs.map(l => ({
                 Time: sanitizeExcelCell(l.created_at), User: sanitizeExcelCell(l.user_name || l.user_email),
@@ -4196,6 +4456,10 @@
           } catch (err) {
             if (myAuthSeq !== _authSeq || !currentUser || !hasRole('admin')) return;
             console.error('exportFullExcelBackup audit_logs error:', err);
+            if (isJwtExpiredError(err)) {
+              await handleExpiredSession();
+              return;
+            }
           }
         }
 
@@ -4204,7 +4468,9 @@
         XLSX.writeFile(wb, `NovaMetal_FullExport_${dStr}.xlsx`);
         if (currentUser) showToast('فایل خروجی اکسل (۷ شیت گزارشی) دانلود شد.', false);
       } finally {
-        _busyLocks.delete('export_excel');
+        if (myAuthSeq === _authSeq) {
+          _busyLocks.delete('export_excel');
+        }
       }
     }
 
